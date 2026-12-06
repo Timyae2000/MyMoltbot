@@ -7,7 +7,8 @@
 //
 // Logic (three layers, all must agree):
 //   1. Trend    : LogReg channel direction (end > start) and short-term LogReg slope (end > end[3])
-//   2. Trigger  : Banker fund-flow trend crosses over the bull/bear line (setup)
+//   2. Trigger  : Banker YELLOW candle = fund-flow trend crosses over the bull/bear line while the line is below 25 (V1 definition)
+//                 Short mirror ("inverse yellow"): crosses under while the line is above 75
 //   3. Pullback : within N bars price pulls back to the chosen level, holds it, and a candle closes
 //                 back in the trade direction while the fund-flow is still bullish -> entry next bar open
 //   Exits       : stop below the retest swing low (ATR buffer), R-multiple take-profit, optional breakeven,
@@ -33,20 +34,20 @@ lrLen         = input.int(100, 'LogReg Lookback', minval = 20, group = G_LR)
 lrWidth       = input.float(1.5, 'Channel Width (σ of log residuals)', step = 0.1, group = G_LR)
 lrOuter       = input.float(0.3, 'Outer Band Offset (σ)', step = 0.1, group = G_LR)
 useChannelDir = input.bool(true, 'Require channel direction (end vs start)', group = G_LR)
-useLrSlope    = input.bool(true, 'Require short-term LogReg slope (end vs end[3])', group = G_LR)
+useLrSlope    = input.bool(false, 'Require short-term LogReg slope (end vs end[3])', group = G_LR, tooltip = 'Off by default: a yellow candle forms at the bottom of the 34-bar range, where the short-term slope has usually just turned down')
 
 rawLen       = input.int(27, 'Raw Stochastic Length', minval = 2, group = G_BF)
 fastLen      = input.int(5, 'Fast Smoothing', minval = 1, group = G_BF)
 slowLen      = input.int(3, 'Slow Smoothing', minval = 1, group = G_BF)
 bandLen      = input.int(34, 'Bull/Bear Band Length', minval = 2, group = G_BF)
 bbEmaLen     = input.int(13, 'Bull/Bear EMA Length', minval = 1, group = G_BF)
-longTrigZone = input.float(50, 'Long trigger: bull/bear line below', minval = 0, maxval = 100, group = G_BF, tooltip = 'V1 used 25 (rare in trends). 50 = trigger in the lower half of the range')
-shortTrigZone = input.float(50, 'Short trigger: bull/bear line above', minval = 0, maxval = 100, group = G_BF)
+yellowZone   = input.float(25, 'Yellow candle: bull/bear line below', minval = 0, maxval = 100, group = G_BF, tooltip = 'Long trigger = Banker yellow candle. V1 hard-coded 25')
+invYellowZone = input.float(75, 'Inverse yellow (short): bull/bear line above', minval = 0, maxval = 100, group = G_BF, tooltip = 'Short trigger = mirror of the yellow candle')
 exitZone     = input.float(75, 'Long exit zone (cross under above)', minval = 0, maxval = 100, group = G_BF)
 entryZone    = input.float(25, 'Short exit zone (cross over below)', minval = 0, maxval = 100, group = G_BF)
 
 usePullback  = input.bool(true, 'Require pullback confirmation', group = G_PB, tooltip = 'Off = enter directly on the Banker trigger (for comparison in the Strategy Tester)')
-pbSrc        = input.string('LogReg Mid', 'Pullback level', options = ['LogReg Mid', 'EMA', 'Setup Bar Close'], group = G_PB)
+pbSrc        = input.string('Yellow Bar Low/High', 'Pullback level', options = ['Yellow Bar Low/High', 'Yellow Bar Close', 'LogReg Mid', 'EMA'], group = G_PB, tooltip = 'Yellow Bar Low/High: long retests the yellow candle low and holds it (short: inverse-yellow high)')
 pbEmaLen     = input.int(21, 'EMA Length (if EMA)', minval = 1, group = G_PB)
 pbTol        = input.float(0.3, 'Touch tolerance (x ATR)', minval = 0, step = 0.1, group = G_PB, tooltip = 'Long: low must reach level + tol*ATR')
 pbInvalid    = input.float(0.5, 'Invalidation (close beyond level, x ATR)', minval = 0, step = 0.1, group = G_PB)
@@ -133,8 +134,10 @@ bool  trendShortOK = (not useChannelDir or not chUp) and (not useLrSlope or not 
 bool bfBull      = fft > bbl
 bool bfCrossUp   = ta.crossover(fft, bbl)
 bool bfCrossDn   = ta.crossunder(fft, bbl)
-bool bfLongTrig  = bfCrossUp and bbl < longTrigZone
-bool bfShortTrig = bfCrossDn and bbl > shortTrigZone
+bool bfYellow    = bfCrossUp and bbl < yellowZone      // Banker yellow candle (V1)
+bool bfInvYellow = bfCrossDn and bbl > invYellowZone   // mirrored short trigger
+bool bfLongTrig  = bfYellow
+bool bfShortTrig = bfInvYellow
 bool bfLongExit  = bfCrossDn and bbl > exitZone
 bool bfShortExit = bfCrossUp and bbl < entryZone
 
@@ -149,7 +152,9 @@ bool  volOK  = not pbNeedVol or na(volume) or volume > ta.sma(volume, 20)
 var int   setupDir   = 0      // 1 = waiting for long pullback, -1 = waiting for short pullback
 var int   setupBar   = na
 var float setupClose = na
-float pbLevel = pbSrc == 'LogReg Mid' ? lrMid : pbSrc == 'EMA' ? ema : setupClose
+var float setupLow   = na
+var float setupHigh  = na
+float pbLevel = pbSrc == 'LogReg Mid' ? lrMid : pbSrc == 'EMA' ? ema : pbSrc == 'Yellow Bar Close' ? setupClose : setupDir == -1 ? setupHigh : setupLow
 
 bool flat        = strategy.position_size == 0
 bool longSignal  = false
@@ -189,6 +194,7 @@ if flat and setupDir == 0 and not longSignal and not shortSignal
             setupDir := 1
             setupBar := bar_index
             setupClose := close
+            setupLow := low
             newSetupL := true
         else
             longSignal := true
@@ -197,6 +203,7 @@ if flat and setupDir == 0 and not longSignal and not shortSignal
             setupDir := -1
             setupBar := bar_index
             setupClose := close
+            setupHigh := high
             newSetupS := true
         else
             shortSignal := true
@@ -261,8 +268,9 @@ plot(pbSrc == 'EMA' ? ema : na, 'Pullback EMA', color = color.new(color.orange, 
 plot(setupDir != 0 ? pbLevel : na, 'Pullback Level (armed)', color = color.yellow, style = plot.style_linebr, linewidth = 2)
 plot(strategy.position_size != 0 ? slLvl : na, 'Stop', color = color.red, style = plot.style_linebr)
 plot(strategy.position_size != 0 ? tpLvl : na, 'Target', color = color.teal, style = plot.style_linebr)
-plotshape(newSetupL, 'Long setup', shape.circle, location.belowbar, color.new(color.lime, 0), size = size.tiny, text = 'set')
-plotshape(newSetupS, 'Short setup', shape.circle, location.abovebar, color.new(color.fuchsia, 0), size = size.tiny, text = 'set')
+plotshape(bfYellow and not newSetupL, 'Yellow candle (filtered out)', shape.diamond, location.belowbar, color.new(color.yellow, 60), size = size.tiny)
+plotshape(newSetupL, 'Long setup (yellow)', shape.diamond, location.belowbar, color.yellow, size = size.small, text = 'Y')
+plotshape(newSetupS, 'Short setup (inverse yellow)', shape.diamond, location.abovebar, color.fuchsia, size = size.small, text = 'iY')
 plotshape(longSignal, 'Long confirm', shape.triangleup, location.belowbar, color.lime, size = size.small, text = 'PB✓')
 plotshape(shortSignal, 'Short confirm', shape.triangledown, location.abovebar, color.fuchsia, size = size.small, text = 'PB✓')
 plot(fft, 'Banker Trend', display = display.data_window)
@@ -281,8 +289,8 @@ if showDash and barstate.islast
     table.cell(dash, 0, 4, 'Stop / Target', text_color = color.white, text_size = size.small)
     table.cell(dash, 1, 4, strategy.position_size != 0 ? str.tostring(slLvl, format.mintick) + ' / ' + str.tostring(tpLvl, format.mintick) : '-', text_color = color.white, text_size = size.small)
 
-float armedLevel = pbSrc == 'Setup Bar Close' ? close : pbLevel
+float armedLevel = pbSrc == 'Yellow Bar Close' ? close : pbSrc == 'Yellow Bar Low/High' ? (newSetupS ? high : low) : pbLevel
 if newSetupL
-    alert('Long setup armed, waiting for pullback to ' + str.tostring(armedLevel, format.mintick), alert.freq_once_per_bar_close)
+    alert('Yellow candle: long setup armed, waiting for pullback to ' + str.tostring(armedLevel, format.mintick), alert.freq_once_per_bar_close)
 if newSetupS
-    alert('Short setup armed, waiting for pullback to ' + str.tostring(armedLevel, format.mintick), alert.freq_once_per_bar_close)
+    alert('Inverse yellow: short setup armed, waiting for pullback to ' + str.tostring(armedLevel, format.mintick), alert.freq_once_per_bar_close)
